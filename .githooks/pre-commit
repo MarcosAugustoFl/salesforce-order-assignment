@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Git pre-commit hook: refuses commits that add secrets or files that hold them.
+# Enable once per clone: git config core.hooksPath .githooks
+set -uo pipefail
+
+fail=0
+
+# 1. Files that must never be committed (they contain session tokens or keys).
+blocked_files="$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(\.postman_environment\.json$|(^|/)\.sfdx/|(^|/)\.sf/|\.key$|\.pem$|(^|/)\.env$|settings\.local\.json$)' || true)"
+if [ -n "$blocked_files" ]; then
+  echo "pre-commit: these files must not be committed:" >&2
+  echo "$blocked_files" | sed 's/^/  /' >&2
+  fail=1
+fi
+
+# 2. Secret patterns in added lines.
+patterns=(
+  '00D[A-Za-z0-9]{12,15}![A-Za-z0-9._]{20,}'          # Salesforce access token / session id
+  'gh[pousr]_[A-Za-z0-9]{30,}'                          # GitHub token
+  '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'               # private key
+  'AKIA[0-9A-Z]{16}'                                    # AWS access key
+  '(client_secret|consumer_secret)["'\'' ]*[:=]["'\'' ]*[A-Za-z0-9]{20,}'  # OAuth client secret literal
+)
+added="$(git diff --cached -U0 --diff-filter=ACMR | grep -E '^\+[^+]' || true)"
+for pattern in "${patterns[@]}"; do
+  matches="$(printf '%s\n' "$added" | grep -nE -- "$pattern" || true)"
+  if [ -n "$matches" ]; then
+    echo "pre-commit: possible secret matching /$pattern/:" >&2
+    printf '%s\n' "$matches" | cut -c1-120 | sed 's/^/  /' >&2
+    fail=1
+  fi
+done
+
+if [ "$fail" -ne 0 ]; then
+  echo "pre-commit: commit blocked. Remove the secret (the exercise's fixture webhook secret is the only allowed one)." >&2
+  exit 1
+fi
