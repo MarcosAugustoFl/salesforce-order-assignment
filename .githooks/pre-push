@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Git pre-push hook: validates that the branch deploys and that all Apex tests pass, without changing
+# the org (check-only deploy). Runs against the project's default org (order-assignment).
+# Skip only when you know why: SKIP_APEX_TESTS=1 git push
+set -uo pipefail
+
+if [ "${SKIP_APEX_TESTS:-}" = "1" ]; then
+  echo "pre-push: SKIP_APEX_TESTS=1, skipping deploy validation and tests." >&2
+  exit 0
+fi
+if [ ! -d force-app ]; then
+  exit 0 # nothing to validate
+fi
+if ! command -v sf >/dev/null 2>&1; then
+  echo "pre-push: Salesforce CLI (sf) not found. Install it or push with SKIP_APEX_TESTS=1." >&2
+  exit 1
+fi
+
+echo "pre-push: validating deploy and running Apex tests (check-only, the org is not changed)…" >&2
+result="$(sf project deploy validate --source-dir force-app --test-level RunLocalTests --wait 20 --json 2>/dev/null)"
+summary="$(printf '%s' "$result" | python3 -c '
+import json, sys
+try:
+    r = json.load(sys.stdin)
+except Exception:
+    print("FAIL could not read the CLI output"); sys.exit()
+res = r.get("result") or {}
+details = res.get("details") or {}
+tests = details.get("runTestResult") or {}
+failures = tests.get("failures") or []
+failures = failures if isinstance(failures, list) else [failures]
+comp = details.get("componentFailures") or []
+comp = comp if isinstance(comp, list) else [comp]
+ok = res.get("success") is True or res.get("status") == "Succeeded"
+lines = ["%s.%s: %s" % (f.get("name"), f.get("methodName"), f.get("message")) for f in failures]
+lines += ["%s: %s" % (c.get("fullName"), c.get("problem")) for c in comp]
+print(("OK " if ok else "FAIL ") + "tests run: %s, failures: %s" % (tests.get("numTestsRun"), tests.get("numFailures")))
+for line in lines[:15]:
+    print("  " + line)
+')"
+echo "pre-push: $summary" >&2
+case "$summary" in
+  OK*) exit 0 ;;
+  *) echo "pre-push: push blocked. Fix the failures above." >&2; exit 1 ;;
+esac
